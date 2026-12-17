@@ -5,7 +5,8 @@ Recursive Site & GitHub Pages Asset Fetcher
 Fetches a target URL (including GitHub Pages sites and GitHub repo URLs),
 scans index.html, CSS, JS, manifest.json, and sw.js for linked assets
 (href, src, iframes, relative paths, dynamic JS loaders, CSS url(), etc.),
-and mirrors the entire directory tree into Sites/<Sitename>/.
+mirrors the entire directory tree into Sites/<Sitename>/, and updates
+Sites/manifest.json with an index of all fetched site folders and entry paths.
 
 Uses only Python's standard library (no third-party pip packages required).
 """
@@ -242,10 +243,62 @@ def download_url(url: str) -> bytes | None:
     return None
 
 
+def update_sites_manifest(sites_root: Path):
+    """
+    Scans all subdirectories inside Sites/ and writes Sites/manifest.json
+    so an HTML directory/launcher page can dynamically read each site's
+    display name, folder name, and index.html path.
+    """
+    sites_root.mkdir(parents=True, exist_ok=True)
+    entries = []
+
+    for folder in sorted(sites_root.iterdir()):
+        if not folder.is_dir():
+            continue
+
+        index_file = folder / "index.html"
+        if not index_file.exists():
+            # Fallback to any .html file in the folder root if index.html is absent
+            html_files = sorted(folder.glob("*.html"))
+            entry_filename = html_files[0].name if html_files else "index.html"
+        else:
+            entry_filename = "index.html"
+
+        # Extract <title> from index.html if present for a clean human-readable name
+        display_name = folder.name
+        entry_path_on_disk = folder / entry_filename
+        if entry_path_on_disk.exists():
+            try:
+                html_text = entry_path_on_disk.read_text(encoding="utf-8", errors="ignore")
+                title_match = re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.IGNORECASE | re.DOTALL)
+                if title_match and title_match.group(1).strip():
+                    display_name = re.sub(r"\s+", " ", title_match.group(1)).strip()
+            except Exception:
+                pass
+
+        entries.append({
+            "name": display_name,
+            "folder": folder.name,
+            "path": f"Sites/{folder.name}/{entry_filename}",
+            "index": f"{folder.name}/{entry_filename}"
+        })
+
+    manifest_data = {
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "count": len(entries),
+        "sites": entries
+    }
+
+    manifest_path = sites_root / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+    print(f"Updated directory index: {manifest_path.resolve()} ({len(entries)} site(s))")
+
+
 def crawl_site(raw_input: str):
     start_url = normalize_github_url(raw_input)
     site_name = derive_site_folder_name(start_url)
-    site_dir = Path("Sites") / site_name
+    sites_root = Path("Sites")
+    site_dir = sites_root / site_name
     site_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\nTarget URL : {start_url}")
@@ -285,7 +338,7 @@ def crawl_site(raw_input: str):
         local_path.parent.mkdir(parents=True, exist_ok=True)
         local_path.write_bytes(raw_bytes)
         saved_count += 1
-        print(f"   -> Saved: {local_path.relative_to(Path('Sites'))}")
+        print(f"   -> Saved: {local_path.relative_to(sites_root)}")
 
         # If this file is HTML, CSS, JS, JSON, or Manifest, scan it for more references
         if ext in SCANNABLE_EXTENSIONS:
@@ -311,6 +364,9 @@ def crawl_site(raw_input: str):
 
         # Polite crawl delay
         time.sleep(0.1)
+
+    # Rebuild Sites/manifest.json with all folders and index.html paths
+    update_sites_manifest(sites_root)
 
     print(f"\nDone! Saved {saved_count} file(s) into: {site_dir.resolve()}")
 
